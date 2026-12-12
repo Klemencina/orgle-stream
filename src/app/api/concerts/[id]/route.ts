@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { getStripe } from '@/lib/stripe'
 import { Prisma } from '@prisma/client'
-import { LocalizedConcert, Performer } from '@/types/concert'
+import { ConcertDetails, LocalizedConcert, Performer } from '@/types/concert'
 import { auth } from '@clerk/nextjs/server'
 import { isAdmin } from '@/lib/auth'
 import { archiveConcert, replaceConcertDetails } from '@/lib/concerts'
@@ -63,6 +63,7 @@ export async function GET(
     const wantStream = searchParams.get('stream') === 'true'
     const checkOnly = searchParams.get('check') === 'true'
     const allTranslations = searchParams.get('allTranslations') === 'true'
+    const programTranslations = searchParams.get('programTranslations') === 'true'
     const admin = searchParams.get('admin') === 'true'
     const { id } = await params
     if (wantStream || checkOnly) {
@@ -95,7 +96,7 @@ export async function GET(
             translations: allTranslations ? true : {
               where: {
                 locale: {
-                  in: [locale, 'sl', 'original']
+                  in: programTranslations ? ['sl', 'original'] : [locale, 'sl', 'original']
                 }
               }
             }
@@ -119,6 +120,14 @@ export async function GET(
       )
     }
 
+    const translatedProgram = () => concert.program.map(piece => ({
+      id: piece.id,
+      order: piece.order,
+      translations: piece.translations.map(({ locale, title, composer, subtitles }) => ({
+        locale, title, composer, subtitles,
+      })),
+    }))
+
     if (allTranslations) {
       // Return all translations for editing
       const allTranslationsData = {
@@ -138,18 +147,9 @@ export async function GET(
           description: translation.description,
           performers: translation.performers ?? null
         })),
-        program: concert.program.map((piece) => ({
-          id: piece.id,
-          order: piece.order,
-          translations: piece.translations.map((translation) => ({
-            locale: translation.locale,
-            title: translation.title,
-            composer: translation.composer,
-            subtitles: (translation as { subtitles?: string[] }).subtitles || []
-          }))
-        }))
+        program: translatedProgram()
       }
-        return NextResponse.json(allTranslationsData)
+      return NextResponse.json(allTranslationsData)
     }
 
     // Single translation for public viewing
@@ -179,7 +179,7 @@ export async function GET(
       }
     }
 
-    const localizedConcert: LocalizedConcert & { stripeProductId?: string | null; stripePriceId?: string | null; priceAmountCents?: number; priceCurrency?: string } = {
+    const localizedConcert: Omit<LocalizedConcert, 'program'> = {
       id: concert.id,
       groups: concert.groups.map(group => ({ id: group.id, name: getGroupName(group, locale) })),
       title: translation.title,
@@ -195,6 +195,13 @@ export async function GET(
       createdAt: concert.createdAt.toISOString(),
       updatedAt: concert.updatedAt.toISOString(),
       performers: isValidPerformers(translation.performers) ? translation.performers : undefined,
+    }
+    if (programTranslations) {
+      return NextResponse.json<ConcertDetails>({ ...localizedConcert, program: translatedProgram() })
+    }
+
+    return NextResponse.json<LocalizedConcert>({
+      ...localizedConcert,
       program: concert.program.map((piece) => {
         const preferredLocale = (locale === 'sl' || locale === 'original') ? locale : 'sl'
         const translations = piece.translations || []
@@ -214,9 +221,7 @@ export async function GET(
           subtitles: (pieceTranslation as { subtitles?: string[] }).subtitles || []
         }
       })
-    }
-
-    return NextResponse.json(localizedConcert)
+    })
   } catch (error) {
     console.error('Error fetching concert:', error)
     return NextResponse.json(

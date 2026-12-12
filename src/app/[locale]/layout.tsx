@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { ClerkProvider } from "@clerk/nextjs";
 import { NextIntlClientProvider } from 'next-intl';
-import { getMessages } from 'next-intl/server';
+import { getMessages, setRequestLocale } from 'next-intl/server';
 import Header from "@/components/Header";
 import Footer from "@/components/Footer";
 
@@ -19,6 +19,7 @@ export default async function LocaleLayout({
 }>) {
   // Await the params before destructuring
   const { locale } = await params;
+  setRequestLocale(locale);
 
   let messages;
   try {
