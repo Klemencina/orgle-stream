@@ -70,3 +70,9 @@ export interface LocalizedConcert {
   stripeProductId?: string
   stripePriceId?: string
 }
+
+export type ConcertDetails = Omit<LocalizedConcert, 'program'> & {
+  program: Array<Pick<ProgramPiece, 'id' | 'order'> & {
+    translations: Array<Pick<ProgramPieceTranslation, 'locale' | 'title' | 'composer' | 'subtitles'>>
+  }>
+}

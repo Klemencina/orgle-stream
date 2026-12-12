@@ -7,13 +7,14 @@ import Link from 'next/link';
 import Image from 'next/image';
 import { useParams, useSearchParams } from 'next/navigation';
 import { useTranslations } from 'next-intl';
-import { LocalizedConcert, ProgramPiece } from '@/types/concert';
+import type { ConcertDetails } from '@/types/concert';
 import { SignedIn, SignedOut, useUser } from '@clerk/nextjs';
 import dynamic from 'next/dynamic';
 import FestivalPassOffer from '@/components/FestivalPassOffer';
 import ConcertDescription from '@/components/ConcertDescription';
 import { startPurchaseCheck, type PurchaseCheck } from '@/lib/purchase-check';
 import { REPORT_EMAIL_LIMIT, REPORT_MESSAGE_LIMIT } from '@/lib/support-report';
+import { startAvailabilityChecks } from '@/lib/availability-check';
 import { getViewingWindow } from '@/lib/viewing-window';
 
 // Define the dynamic component at module scope to avoid remounting on every render
@@ -60,8 +61,7 @@ export default function ConcertPage() {
   const [timeLeft, setTimeLeft] = useState<CountdownTime>({ days: 0, hours: 0, minutes: 0, seconds: 0 });
   const [isLive, setIsLive] = useState(false);
   const [everLive, setEverLive] = useState(false);
-  const [concert, setConcert] = useState<LocalizedConcert | null>(null);
-  const [fullProgram, setFullProgram] = useState<ProgramPiece[] | null>(null);
+  const [concert, setConcert] = useState<ConcertDetails | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [programView, setProgramView] = useState<'sl' | 'original'>('sl');
@@ -100,39 +100,16 @@ export default function ConcertPage() {
   useEffect(() => {
     async function fetchConcert() {
       try {
-        const currentLocale = locale || 'en';
-        const isAdmin = previewRequested;
-        const adminQuery = isAdmin ? '&admin=true' : '';
-        const response = await fetch(`/api/concerts/${concertId}?locale=${currentLocale}${adminQuery}`, {
-          method: 'GET',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        });
-        if (!response.ok) {
-          if (response.status === 404) {
-            setConcert(null);
-          } else {
-            throw new Error('Failed to fetch concert');
-          }
-        } else {
-          const data = await response.json();
-          setConcert(data);
+        const query = new URLSearchParams({ locale, programTranslations: 'true' });
+        if (previewRequested) query.set('admin', 'true');
+        const response = await fetch(`/api/concerts/${encodeURIComponent(concertId)}?${query}`);
+        if (response.status === 404) {
+          setConcert(null);
+          return;
         }
-        // Also fetch full translations for program display (Slovenian + Original)
-        const fullRes = await fetch(`/api/concerts/${concertId}?allTranslations=true${isAdmin ? '&admin=true' : ''}`, {
-          method: 'GET',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        });
-        if (fullRes.ok) {
-          const fullData = await fullRes.json();
-          if (fullData && Array.isArray(fullData.program)) {
-            setFullProgram(fullData.program);
-            setProgramView(locale === 'sl' ? 'sl' : 'original');
-          }
-        }
+        if (!response.ok) throw new Error('Failed to fetch concert');
+        setConcert(await response.json());
+        setProgramView(locale === 'sl' ? 'sl' : 'original');
       } catch (err) {
         setError(err instanceof Error ? err.message : 'An error occurred');
       } finally {
@@ -179,41 +156,21 @@ export default function ConcertPage() {
 
   useEffect(() => {
     if (!concert) return;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    let request: AbortController | null = null;
     setIsLive(false);
     setEverLive(false);
-    async function checkServerAvailability() {
-      if (stopped) return;
-      if (document.visibilityState === 'hidden') {
-        timer = setTimeout(checkServerAvailability, 15000);
-        return;
-      }
-      request = new AbortController();
-      const timeout = setTimeout(() => request?.abort(), 5000);
-      try {
-        const res = await fetch(`/api/concerts/${encodeURIComponent(concert!.id)}?check=true${adminPreview ? '&admin=true' : ''}`, {
-          cache: 'no-store', signal: request.signal,
-        });
-        if (!res.ok) throw new Error('Status unavailable');
-        const data = await res.json();
-        if (!stopped) {
-          const available = Boolean(data.available);
-          setIsLive(available);
-          if (available) setEverLive(true);
-          if (typeof data.now === 'number') setServerOffset(data.now - Date.now());
-        }
-      } catch {
-        if (!stopped) setIsLive(false);
-      } finally {
-        clearTimeout(timeout);
-        if (!stopped) timer = setTimeout(checkServerAvailability, 15000);
-      }
-    }
-    void checkServerAvailability();
-    return () => { stopped = true; clearTimeout(timer); request?.abort(); };
   }, [concert, adminPreview]);
+
+  useEffect(() => {
+    if (!concert) return;
+    return startAvailabilityChecks({
+      concertId: concert.id, adminPreview, reportOpen,
+      onStatus(available, now) {
+        setIsLive(available);
+        if (available) setEverLive(true);
+        if (now !== undefined) setServerOffset(now - Date.now());
+      },
+    });
+  }, [concert, adminPreview, reportOpen]);
 
   if (loading) {
     return (
@@ -343,7 +300,7 @@ export default function ConcertPage() {
 
               {/* Program list: show either Slovenian or Original based on user choice */}
               <div className="space-y-2">
-                {(fullProgram ?? []).sort((a, b) => a.order - b.order).map((piece) => {
+                {concert.program.map((piece) => {
                   const sl = piece.translations.find(t => t.locale === 'sl') || null;
                   const original = piece.translations.find(t => t.locale === 'original') || null;
                   const chosen = programView === 'sl' ? sl : original;
@@ -355,9 +312,9 @@ export default function ConcertPage() {
                       <div className={`whitespace-pre-line break-words font-medium ${isIntermission ? 'text-gray-500 dark:text-gray-400' : 'text-gray-900 dark:text-white'}`}>
                         {chosen?.title || ''}
                       </div>
-                      {(chosen as unknown as { subtitles?: string[] })?.subtitles?.length ? (
+                      {chosen?.subtitles?.length ? (
                         <div className="mt-1 ml-4 space-y-0.5">
-                          {((chosen as unknown as { subtitles?: string[] }).subtitles || []).map((s, idx) => (
+                          {chosen.subtitles.map((s, idx) => (
                             <div key={idx} className="text-sm text-gray-500 dark:text-gray-400 italic">
                               {s}
                             </div>
@@ -433,9 +390,9 @@ export default function ConcertPage() {
                     <h3 className="text-xl font-bold text-gray-900 dark:text-white mb-4 text-center">
                       {t('concert.purchaseToWatch')}
                     </h3>
-                    {typeof (concert as Partial<LocalizedConcert> & { priceAmountCents?: number; priceCurrency?: string }).priceAmountCents === 'number' && (
+                    {typeof concert.priceAmountCents === 'number' && (
                       <p className="text-center text-gray-700 dark:text-gray-200 mb-4">
-                        {new Intl.NumberFormat(locale, { style: 'currency', currency: ((concert as Partial<LocalizedConcert> & { priceCurrency?: string }).priceCurrency || 'eur').toUpperCase() }).format((((concert as Partial<LocalizedConcert> & { priceAmountCents?: number }).priceAmountCents || 0) / 100))}
+                        {new Intl.NumberFormat(locale, { style: 'currency', currency: (concert.priceCurrency || 'eur').toUpperCase() }).format(concert.priceAmountCents / 100)}
                       </p>
                     )}
                     <div className="flex flex-col gap-3 justify-center">
